@@ -111,6 +111,17 @@ A healthy run logs BUSY released after about 17-20 s on `display`.
 - Stop the dashboard before hardware tests: `pkill -f main.py`.
 - `pinctrl get 17,18,24,25` shows the live pin state (Bookworm).
 
+## Display layouts
+
+`DISPLAY_LAYOUT` (1 or 2, env var overrides) picks `render_display_1` (the
+original, keep unchanged) or `render_display_2` (work calendar in column 1, all
+weather in column 2, printer/EV in place of Gmail). Display 2's calendar comes
+from a secret iCal URL in the gitignored `calendar.json`; never log that URL
+(requests exceptions include it). `ics_prefilter` drops old VEVENTs before
+parsing because a Google feed holds years of meetings. Overlays in Display 2
+add `('ellipse', box, color)` and `('fill_white', rect, color, radius, holes)`,
+which colors only the white pixels in a rounded rect so text stays black.
+
 ## Weather sources
 
 - Open-Meteo: temperature, pressure, hourly and 5-day forecast (column 1,

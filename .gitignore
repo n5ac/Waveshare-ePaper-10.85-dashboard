@@ -13,6 +13,8 @@ tempest_rain.json
 tempest_rain.json.tmp
 spotify_token.json
 spotify_token.json.tmp
+smartcar.json
+calendar.json
 strava_token.json
 
 # Claude Code personal settings

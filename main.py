@@ -18,9 +18,10 @@ import subprocess
 import math
 import calendar
 import urllib.parse
+import re
 from collections import deque
-from datetime import datetime, timezone
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter
+from datetime import datetime, timezone, timedelta, time as dtime
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter, ImageChops
 from logging.handlers import RotatingFileHandler
 
 # --- GMAIL IMPORTS ---
@@ -60,6 +61,11 @@ ENABLE_SPOTIFY = False
 #          refresh, so it updates every REFRESH_INTERVAL_G seconds and the
 #          panel deep-sleeps in between.
 PANEL_TYPE = 'G'
+
+# Which screen layout to draw: 1 = Display 1 (original), 2 = Display 2 (experimental).
+# Override without editing this file: DISPLAY_LAYOUT=2 python3 main.py
+DISPLAY_LAYOUT = int(os.environ.get('DISPLAY_LAYOUT', 1))
+
 REFRESH_INTERVAL_BW = 60
 REFRESH_INTERVAL_G = 300
 # (G) panel: also refresh as soon as the Spotify track changes, but never sooner
@@ -120,6 +126,28 @@ LASTFM_CONF = {
 # Web API is used directly; otherwise Last.fm (LASTFM_CONF) if configured.
 SPOTIFY_TOKEN_FILE = os.path.join(BASE_DIR, 'spotify_token.json')
 SPOTIFY_COVER_COLOR = True  # (G) panel: album cover in black/white/red/yellow; False = B/W
+
+# EV via Smartcar (v3 API): enabled when smartcar.json exists (made by
+# smartcar_setup.py). Shown in column 1's top widget whenever the printer is
+# not actively printing.
+SMARTCAR_FILE = os.path.join(BASE_DIR, 'smartcar.json')
+SMARTCAR_POLL_S = 3600     # each poll is one API call; the plan caps calls per vehicle per month
+CAR_NAME = 'HUMMER EV'
+CAR_LOW_PCT = 20           # (G) panel: battery bar red at or below this
+CAR_STALE_S = 6 * 3600     # hide the widget if no good reply for this long
+
+# Work calendar (Display 2, column 1): a Google-Calendar-style day view.
+# Read from the calendar's "Secret address in iCal format" (Google Calendar >
+# Settings > the calendar > Integrate calendar), so the Pi needs no Google
+# sign-in. Enabled when calendar.json exists (gitignored, keep it secret):
+#   {"ics_url": "https://calendar.google.com/calendar/ical/.../basic.ics",
+#    "self_email": "you@example.com"}
+# self_email is optional: with it, meetings you declined are hidden and ones
+# you have not accepted yet are drawn outlined instead of filled.
+# Needs: pip3 install icalendar recurring-ical-events
+CALENDAR_FILE = os.path.join(BASE_DIR, 'calendar.json')
+CALENDAR_POLL_S = 600      # how often the feed is downloaded
+CALENDAR_WINDOW_H = 5      # hours shown, starting at the current hour
 
 STRAVA_CONF = {
     'TOKEN_FILE': os.path.join(BASE_DIR, 'strava_token.json')
@@ -291,13 +319,16 @@ class DataStore:
             'current_area': 0.0, 'ref_area': 0.0, 'pct': 0.0, 'last_date': '-'
         }
         self.tempest = {'obs_time': 0}
+        self.car = {'ok_time': 0}
+        # events: dicts with title, start/end (epoch s), all_day, tentative
+        self.calendar = {'events': [], 'ok_time': 0, 'error': ''}
         self.crypto = {'btc': 0, 'eth': 0, 'btc_hist': [], 'eth_hist': []}
         self.ping = {'current': None, 'history': deque(maxlen=50)}
 
         self.last_update = {
             'weather': 0, 'strava': 0, 'printer': 0, 'gmail': 0,
             'spotify': 0, 'crypto': 0, 'ping': 0,
-            'claude': 0, 'antigravity': 0, 'codex': 0
+            'claude': 0, 'antigravity': 0, 'codex': 0, 'car': 0, 'calendar': 0
         }
 
 
@@ -858,6 +889,42 @@ def update_data_thread():
                         data_store.antigravity['error'] = True
                 data_store.last_update['antigravity'] = now
 
+            if os.path.exists(SMARTCAR_FILE) and now - data_store.last_update['car'] > SMARTCAR_POLL_S:
+                data_store.last_update['car'] = now
+                try:
+                    car = poll_smartcar()
+                    if car is not None:
+                        car['ok_time'] = now
+                        with data_store.lock:
+                            data_store.car = car
+                except Exception:
+                    logging.exception("Smartcar update error")
+
+            if DISPLAY_LAYOUT == 2 and now - data_store.last_update['calendar'] > CALENDAR_POLL_S:
+                data_store.last_update['calendar'] = now
+                events, err = None, ''
+                if not os.path.exists(CALENDAR_FILE):
+                    err = "No calendar.json (see README)"
+                else:
+                    try:
+                        events = fetch_calendar()
+                    except ImportError:
+                        err = "Missing Python packages:\nicalendar recurring-ical-events"
+                        logging.error("Calendar: pip3 install icalendar recurring-ical-events")
+                    except requests.RequestException as e:
+                        # Never log the exception text: it contains the secret feed URL.
+                        code = getattr(getattr(e, 'response', None), 'status_code', None)
+                        err = f"Calendar download failed{f' ({code})' if code else ''}"
+                        logging.error(f"Calendar: {type(e).__name__}{f' HTTP {code}' if code else ''}")
+                    except Exception as e:
+                        err = "Calendar error (see log)"
+                        logging.error(f"Calendar: parse error: {type(e).__name__}: {str(e)[:200]}")
+                with data_store.lock:
+                    if events is not None:
+                        data_store.calendar = {'events': events, 'ok_time': now, 'error': ''}
+                    else:
+                        data_store.calendar['error'] = err
+
             if ENABLE_SPOTIFY and now - data_store.last_update['spotify'] > 20:
                 data_store.last_update['spotify'] = now
                 try:
@@ -1167,6 +1234,183 @@ def cover_to_panel_colors(src):
     return Image.composite(color, bw, sat.point(lambda v: 255 if v > 90 else 0))
 
 
+_smartcar = {'cfg': None, 'token': None, 'expires': 0}
+
+
+def smartcar_token():
+    """Smartcar v3 application token (client credentials), cached until expiry."""
+    if _smartcar['cfg'] is None:
+        with open(SMARTCAR_FILE) as f:
+            _smartcar['cfg'] = json.load(f)
+    cfg = _smartcar['cfg']
+    if _smartcar['token'] and time.time() < _smartcar['expires']:
+        return _smartcar['token']
+    url = 'https://iam.smartcar.com/oauth2/token'
+    resp = requests.post(url, timeout=15, auth=(cfg['client_id'], cfg['client_secret']),
+                         data={'grant_type': 'client_credentials'})
+    if resp.status_code in (400, 401):  # some servers want the credentials in the body
+        resp = requests.post(url, timeout=15, data={
+            'grant_type': 'client_credentials',
+            'client_id': cfg['client_id'], 'client_secret': cfg['client_secret']})
+    if resp.status_code != 200:
+        logging.warning(f"Smartcar: token request failed ({resp.status_code}): {resp.text[:200]}")
+        return None
+    tok = resp.json()
+    _smartcar['token'] = tok['access_token']
+    _smartcar['expires'] = time.time() + tok.get('expires_in', 3600) - 120
+    return _smartcar['token']
+
+
+def parse_smartcar_signals(payload):
+    """Signals response -> {'soc', 'range_mi', 'charging', 'plugged', 'full_in_min',
+    'status', 'updated'} (None where unavailable)."""
+    sig, updated = {}, None
+    for d in payload.get('data', []):
+        a = d.get('attributes', {})
+        if (a.get('status') or {}).get('value', 'SUCCESS') != 'SUCCESS':
+            continue
+        sig[a.get('code')] = a.get('body') or {}
+        t = (d.get('meta') or {}).get('oemUpdatedAt')
+        if t and a.get('code') == 'tractionbattery-stateofcharge':
+            updated = t
+    val = lambda code: sig.get(code, {}).get('value')
+    rng = sig.get('tractionbattery-range', {})
+    range_mi = None
+    if rng.get('value') is not None:
+        range_mi = rng['value'] / 1.609344 if rng.get('unit', 'km') == 'km' else rng['value']
+    return {'soc': val('tractionbattery-stateofcharge'), 'range_mi': range_mi,
+            'charging': val('charge-ischarging'), 'plugged': val('charge-ischargingcableconnected'),
+            'full_in_min': val('charge-timetocomplete'),
+            'status': val('charge-detailedchargingstatus'), 'updated': updated}
+
+
+def poll_smartcar():
+    token = smartcar_token()
+    if not token:
+        return None
+    cfg = _smartcar['cfg']
+    resp = requests.get(f"https://vehicle.api.smartcar.com/v3/vehicles/{cfg['vehicle_id']}/signals",
+                        headers={'Authorization': f'Bearer {token}', 'sc-user-id': cfg['user_id']},
+                        timeout=20)
+    if resp.status_code == 401:
+        _smartcar['token'] = None
+    if resp.status_code != 200:
+        logging.warning(f"Smartcar: signals request failed ({resp.status_code}): {resp.text[:200]}")
+        return None
+    car = parse_smartcar_signals(resp.json())
+    if car['soc'] is None:
+        logging.warning("Smartcar: no state of charge in the signals response")
+        return None
+    return car
+
+
+def _ics_keep(ev, day0, day1):
+    """Could this VEVENT (unfolded text) have an occurrence between day0 and
+    day1 (YYYYMMDD strings, compared as text)?"""
+    rr = re.search(r'^RRULE:(.*)$', ev, re.M)
+    if rr:
+        until = re.search(r'UNTIL=(\d{8})', rr.group(1))
+        return not until or until.group(1) >= day0
+    if re.search(r'^RDATE', ev, re.M):
+        return True
+    def day(key):
+        m = re.search(rf'^{key}[;:][^\n]*?(\d{{8}})', ev, re.M)
+        return m.group(1) if m else None
+    start, end, rid = day('DTSTART'), day('DTEND'), day('RECURRENCE-ID')
+    if rid and day0 <= rid <= day1:
+        return True
+    return bool(start) and start <= day1 and (end or start) >= day0
+
+
+def ics_prefilter(text, day0, day1):
+    """Drop VEVENTs that cannot touch [day0, day1]. A Google feed holds years
+    of meetings; parsing all of it every poll is slow on the Pi Zero."""
+    text = re.sub(r'\n[ \t]', '', text.replace('\r\n', '\n'))   # unfold lines
+    out, pos = [], 0
+    for m in re.finditer(r'^BEGIN:VEVENT\n.*?^END:VEVENT\n?', text, re.S | re.M):
+        out.append(text[pos:m.start()])
+        if _ics_keep(m.group(0), day0, day1):
+            out.append(m.group(0))
+        pos = m.end()
+    out.append(text[pos:])
+    return ''.join(out)
+
+
+def fetch_calendar():
+    """Today's and the next two days' events from the iCal feed in
+    CALENDAR_FILE, sorted by start. Raises on any failure."""
+    import icalendar
+    import recurring_ical_events
+    with open(CALENDAR_FILE) as f:
+        cfg = json.load(f)
+    resp = requests.get(cfg['ics_url'], timeout=30)
+    resp.raise_for_status()
+    tz = datetime.now().astimezone().tzinfo
+    today = datetime.now().date()
+    day0 = (today - timedelta(days=1)).strftime('%Y%m%d')
+    day1 = (today + timedelta(days=4)).strftime('%Y%m%d')
+    cal = icalendar.Calendar.from_ical(ics_prefilter(resp.text, day0, day1))
+    win0 = datetime.combine(today, dtime.min).replace(tzinfo=tz)
+    me = (cfg.get('self_email') or '').strip().lower()
+
+    def as_local(v):
+        if hasattr(v, 'hour'):
+            return v.astimezone(tz) if v.tzinfo else v.replace(tzinfo=tz)
+        return datetime.combine(v, dtime.min).replace(tzinfo=tz)   # all-day date
+
+    events = []
+    for ev in recurring_ical_events.of(cal).between(win0, win0 + timedelta(days=3)):
+        if str(ev.get('STATUS', '')).upper() == 'CANCELLED':
+            continue
+        s_raw = ev.get('DTSTART').dt
+        all_day = not hasattr(s_raw, 'hour')   # a date, not a datetime
+        s = as_local(s_raw)
+        if ev.get('DTEND') is not None:
+            e = as_local(ev.get('DTEND').dt)
+        elif ev.get('DURATION') is not None:
+            e = s + ev.get('DURATION').dt
+        else:
+            e = s + (timedelta(days=1) if all_day else timedelta(0))
+        partstat = 'ACCEPTED'
+        if me:
+            att = ev.get('ATTENDEE')
+            for a in (att if isinstance(att, list) else [att] if att else []):
+                if str(a).lower().replace('mailto:', '') == me:
+                    partstat = str(a.params.get('PARTSTAT', 'NEEDS-ACTION')).upper()
+        if partstat == 'DECLINED':
+            continue
+        events.append({'title': str(ev.get('SUMMARY', '') or '(No title)').strip(),
+                       'start': s.timestamp(), 'end': e.timestamp(), 'all_day': all_day,
+                       'tentative': partstat in ('NEEDS-ACTION', 'TENTATIVE')})
+    events.sort(key=lambda x: (x['start'], -x['end']))
+    return events
+
+
+def fmt_minutes(m):
+    m = int(round(m))
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def draw_battery(draw, x, y, w, h, pct, charging, overlays, color=None):
+    """Upright battery glyph filled to pct, with a lightning bolt while charging."""
+    nub_w, nub_h = w // 3, 5
+    draw.rectangle((x + (w - nub_w) // 2, y, x + (w + nub_w) // 2, y + nub_h), fill=0)
+    body = (x, y + nub_h, x + w, y + h)
+    draw.rectangle(body, outline=0, width=3)
+    inner_h = h - nub_h - 8
+    fill_h = int(inner_h * max(0, min(pct, 100)) / 100)
+    if fill_h > 0:
+        rect = (x + 4, y + h - 4 - fill_h, x + w - 4, y + h - 4)
+        draw.rectangle(rect, fill=0)
+        if color: overlays.append(('rect', rect, color))
+    if charging:
+        cx, cy = x + w / 2, y + nub_h + (h - nub_h) / 2
+        bolt = [(cx + 4, cy - 17), (cx - 9, cy + 3), (cx - 1, cy + 3),
+                (cx - 4, cy + 17), (cx + 9, cy - 3), (cx + 1, cy - 3)]
+        draw.polygon(bolt, fill=255, outline=0)
+        overlays.append(('poly', bolt, 'yellow'))
+
+
 _spotify_tok = {}
 
 
@@ -1363,6 +1607,115 @@ def draw_clock(draw, box, text, font, overlays, color=None, outline=0):
             overlays.append(('text', (cx, y), c, font, color, outline))
 
 
+def draw_calendar_day(draw, box, cal, fonts, overlays):
+    """Google-Calendar-style day view in box: a header (date, next meeting),
+    any all-day events, then CALENDAR_WINDOW_H hours from the current hour.
+    Accepted meetings that have not ended are yellow; past ones are white;
+    ones not yet accepted are white with a heavier outline. A red line marks now."""
+    x0, y0, x1, y1 = box
+    now = datetime.now()
+    now_ts = now.timestamp()
+    events = cal.get('events', [])
+    timed = [e for e in events if not e['all_day']]
+
+    # Header: date on the left, next meeting (or a status) on the right.
+    date_txt = now.strftime('%a %d %b').upper()
+    draw.text((x0, y0), date_txt, font=fonts['20'], fill=0)
+    rw = x1 - x0 - text_width(fonts['20'], date_txt) - 16
+    if cal.get('error') and not cal.get('ok_time'):
+        right, rfont = "", fonts['20']   # the error is shown in the grid below
+    else:
+        rfont = fonts['20']
+        nxt = next((e for e in timed if e['start'] > now_ts), None)
+        if cal.get('ok_time') and now_ts - cal['ok_time'] > 3 * CALENDAR_POLL_S:
+            right = f"Calendar as of {datetime.fromtimestamp(cal['ok_time']):%H%M}"
+        elif nxt is None:
+            right = "No more meetings"
+        else:
+            st = datetime.fromtimestamp(nxt['start'])
+            mins = (nxt['start'] - now_ts) / 60
+            if st.date() != now.date():
+                when = f" {st:%a %H%M}"
+            elif mins < 120:
+                when = f" in {fmt_minutes(max(1, mins))}"
+            else:
+                when = f" at {st:%H%M}"
+            room = rw - text_width(rfont, "Next: " + when)
+            right = "Next: " + ellipsize(nxt['title'], rfont, room) + when
+        right = ellipsize(right, rfont, rw)
+    draw.text((x1 - text_width(rfont, right), y0), right, font=rfont, fill=0)
+    ty0 = y0 + 30
+
+    # All-day events today: one banner line.
+    day_start = datetime.combine(now.date(), dtime.min).timestamp()
+    all_day = [e for e in events if e['all_day'] and e['start'] < day_start + 86400 and e['end'] > day_start]
+    if all_day:
+        rect = (x0 + 60, ty0, x1, ty0 + 24)
+        draw.rounded_rectangle(rect, radius=6, fill=255, outline=0)
+        overlays.append(('fill_white', rect, 'yellow', 6, []))
+        txt = ellipsize(" | ".join(e['title'] for e in all_day), fonts['18'], rect[2] - rect[0] - 12)
+        draw.text((rect[0] + 6, ty0 + 1), txt, font=fonts['18'], fill=0)
+        ty0 += 30
+
+    # Hour grid.
+    win0 = now.replace(minute=0, second=0, microsecond=0).timestamp()
+    win1 = win0 + CALENDAR_WINDOW_H * 3600
+    ph = (y1 - ty0) / CALENDAR_WINDOW_H
+    gx = x0 + 60
+    for k in range(CALENDAR_WINDOW_H):
+        y = ty0 + k * ph
+        lab = datetime.fromtimestamp(win0 + k * 3600).strftime('%H00')
+        draw.text((gx - 6 - text_width(fonts['18'], lab), y if k == 0 else y - 9), lab, font=fonts['18'], fill=0)
+        draw.line((gx, y, x1, y), fill=0)
+    draw.line((gx, ty0, gx, y1), fill=0)
+
+    def ypos(t):
+        return ty0 + (min(max(t, win0), win1) - win0) / 3600 * ph
+
+    # Meetings: one that starts while another is running is indented, so
+    # both stay visible (as in Google Calendar).
+    vis = [e for e in timed if e['end'] > win0 and e['start'] < win1]
+    rects = []
+    for i, e in enumerate(vis):
+        depth = min(2, sum(1 for p in vis[:i] if p['start'] <= e['start'] < p['end']))
+        ya, yb = ypos(e['start']), ypos(e['end'])
+        yb = max(yb, ya + 16)
+        rects.append((round(gx + 4 + depth * (x1 - gx) * 0.4), round(ya + 1), x1, round(yb - 2)))
+    for i, e in enumerate(vis):
+        rect = rects[i]
+        ex0, ya, ex1, yb = rect
+        draw.rounded_rectangle(rect, radius=6, fill=255, outline=0, width=2 if e['tentative'] else 1)
+        if not e['tentative'] and e['end'] > now_ts:
+            # Yellow only where no later (overlapping) block is drawn on top.
+            holes = [r for r in rects[i + 1:] if r[0] < ex1 and r[2] > ex0 and r[1] < yb and r[3] > ya]
+            overlays.append(('fill_white', rect, 'yellow', 6, holes))
+        iw = ex1 - ex0 - 12
+        h = yb - ya
+        span = f"{datetime.fromtimestamp(e['start']):%H%M} - {datetime.fromtimestamp(e['end']):%H%M}"
+        if h >= 42:
+            draw.text((ex0 + 6, ya + 2), ellipsize(e['title'], fonts['20'], iw), font=fonts['20'], fill=0)
+            draw.text((ex0 + 6, ya + 23), span, font=fonts['18'], fill=0)
+        else:
+            f = fonts['20'] if h >= 24 else fonts['18'] if h >= 18 else fonts['16']
+            txt = ellipsize(f"{e['title']}, {datetime.fromtimestamp(e['start']):%H%M}", f, iw)
+            cap = f.getbbox('H')   # center the capitals in the block
+            draw.text((ex0 + 6, round(ya + (h - (cap[3] - cap[1])) / 2 - cap[1])), txt, font=f, fill=0)
+
+    if not cal.get('ok_time') and not vis:
+        msg = cal.get('error') or "Waiting for calendar..."
+        for i, ln in enumerate(msg.split('\n')[:2]):
+            draw.text((gx + 10, ty0 + ph + 8 + i * 24), ellipsize(ln, fonts['20'], x1 - gx - 14), font=fonts['20'], fill=0)
+
+    # Now: red line with a dot on the left.
+    yn = round(ypos(now_ts))
+    line = (gx, yn - 1, x1, yn + 1)
+    dot = (gx - 6, yn - 6, gx + 6, yn + 6)
+    draw.rectangle(line, fill=0)
+    draw.ellipse(dot, fill=0)
+    overlays.append(('rect', line, 'red'))
+    overlays.append(('ellipse', dot, 'red'))
+
+
 def get_weather_icon(code, is_day=1):
     if code == 0:
         return "icon_sun" if is_day else "icon_moon"
@@ -1381,11 +1734,13 @@ def get_weather_icon(code, is_day=1):
     return "icon_sun"
 
 
-def render_screen(epd, fonts):
+# --- DISPLAY 1: the original layout (saved; select with DISPLAY_LAYOUT = 1) ---
+def render_display_1(epd, fonts):
     Himage = Image.new('1', (epd.width, epd.height), 255)
     draw = ImageDraw.Draw(Himage)
     # Painted in color after the 1-bit render (G panel only):
-    #   ('rect', rect, color), ('text', xy, text, font, color[, outline_px]) or ('image', xy, rgb_image)
+    #   ('rect', rect, color), ('poly', points, color), ('text', xy, text, font, color[, outline_px])
+    #   or ('image', xy, rgb_image)
     # Text is recolored through a 1-bit mask of the glyphs (no anti-aliased edges);
     # outline_px leaves a black border of that width inside each stroke.
     color_overlays = []
@@ -1396,6 +1751,7 @@ def render_screen(epd, fonts):
         aqi = data_store.aqi
         strava = data_store.strava.copy()
         printer = data_store.printer.copy()
+        car = data_store.car.copy()
         rob = data_store.roborock.copy()
         gmail_unread = data_store.gmail_unread
         spotify = data_store.spotify.copy()
@@ -1460,9 +1816,43 @@ def render_screen(epd, fonts):
 
     draw.line((col1_x, 150, col_w - 20, 150), fill=0, width=2)
 
-    # Widget 2: Bambu or Crypto
+    # Widget 2: EV (unless the printer is busy), Bambu, or Crypto
     y2 = 170
-    if ENABLE_BAMBU:
+    p_busy = ENABLE_BAMBU and str(printer.get('status', '')).upper() in (
+        'RUNNING', 'PREPARE', 'PAUSE', 'SLICING', 'FAILED')
+    if car.get('ok_time') and time.time() - car['ok_time'] < CAR_STALE_S and not p_busy:
+        soc = car['soc']
+        color = 'red' if soc <= CAR_LOW_PCT else None
+        draw_battery(draw, col1_x + 8, y2 + 2, 40, 76, soc, car.get('charging'), color_overlays, color)
+        draw.text((col1_x + 70, y2), f"{CAR_NAME}: {round(soc)}%", font=fonts['28'], fill=0)
+        bar = (col1_x + 70, y2 + 40, col1_x + 400, y2 + 60)
+        draw.rectangle(bar, outline=0)
+        fill = (bar[0], bar[1], bar[0] + int(330 * max(0, min(soc, 100)) / 100), bar[3])
+        if fill[2] > fill[0]:
+            draw.rectangle(fill, fill=0)
+            if color: color_overlays.append(('rect', fill, color))
+        if car.get('charging'):
+            state = f"Charging, full in {fmt_minutes(car['full_in_min'])}" if car.get('full_in_min') else "Charging"
+        elif car.get('status') == 'FULLY_CHARGED' and car.get('plugged'):
+            state = "Charged, plugged in"
+        elif car.get('plugged'):
+            state = "Plugged in"
+        elif car.get('plugged') is False:
+            state = "Unplugged"
+        else:
+            state = ""
+        parts = [f"{round(car['range_mi'])} mi"] if car.get('range_mi') is not None else []
+        if state: parts.append(state)
+        draw.text((col1_x + 70, y2 + 70), " | ".join(parts), font=fonts['20'], fill=0)
+        try:
+            upd = datetime.fromisoformat(car['updated'].replace('Z', '+00:00'))
+            age = time.time() - upd.timestamp()
+            if age > 2 * 3600:
+                draw.text((col1_x + 70, y2 + 96), f"as of {upd.astimezone().strftime('%a %H%M')}",
+                          font=fonts['20'], fill=0)
+        except (AttributeError, TypeError, ValueError):
+            pass
+    elif ENABLE_BAMBU:
         p_status = str(printer.get('status', 'OFFLINE')).upper()
         draw_icon(draw, col1_x, y2, "icon_3d", (60, 60))
         draw.text((col1_x + 70, y2), f"PRINTER: {p_status}", font=fonts['28'], fill=0)
@@ -1868,6 +2258,9 @@ def render_screen(epd, fonts):
             elif item[0] == 'image':
                 _, xy, img = item
                 Himage.paste(img, xy)
+            elif item[0] == 'poly':
+                _, pts, color = item
+                cdraw.polygon(pts, fill=color, outline='black')
             else:
                 _, xy, text, font, color = item[:5]
                 outline = item[5] if len(item) > 5 else 0
@@ -1880,6 +2273,476 @@ def render_screen(epd, fonts):
                 Himage.paste(color, mask=mask)
 
     return Himage
+
+
+# --- DISPLAY 2: experimental layout (select with DISPLAY_LAYOUT = 2) ---
+# Work calendar in column 1, all weather in column 2, printer/EV in place of mail.
+def render_display_2(epd, fonts):
+    Himage = Image.new('1', (epd.width, epd.height), 255)
+    draw = ImageDraw.Draw(Himage)
+    # Painted in color after the 1-bit render (G panel only):
+    #   ('rect', rect, color), ('poly', points, color), ('text', xy, text, font, color[, outline_px])
+    #   or ('image', xy, rgb_image)
+    # Text is recolored through a 1-bit mask of the glyphs (no anti-aliased edges);
+    # outline_px leaves a black border of that width inside each stroke.
+    color_overlays = []
+
+    if not data_store.lock.acquire(timeout=2.0): return Himage
+    try:
+        weather = data_store.weather.copy()
+        aqi = data_store.aqi
+        strava = data_store.strava.copy()
+        printer = data_store.printer.copy()
+        car = data_store.car.copy()
+        rob = data_store.roborock.copy()
+        gmail_unread = data_store.gmail_unread
+        spotify = data_store.spotify.copy()
+        claude = data_store.claude.copy()
+        antigravity = data_store.antigravity.copy()
+        codex = data_store.codex.copy()
+        tempest = data_store.tempest.copy()
+        crypto = data_store.crypto.copy()
+        ping = data_store.ping.copy()
+        cal = data_store.calendar.copy()
+    finally:
+        data_store.lock.release()
+
+    col_w = epd.width // 3
+
+    # --- COLUMN 1 (Work calendar, then widget 3) ---
+    col1_x = 20
+    draw_calendar_day(draw, (12, 10, col_w - 15, 312), cal, fonts, color_overlays)
+
+    draw.line((col1_x, 320, col_w - 20, 320), fill=0, width=2)
+
+    # Widget 3: Roborock, Antigravity, Codex, Spotify (when connected) or Ping
+    y3 = 340
+    if ENABLE_ROBOROCK:
+        draw_icon(draw, col1_x, y3, "icon_roborock", (50, 50))
+        draw.text((col1_x + 60, y3), f"Bat: {rob['battery']}% | {rob['status']}", font=fonts['28'], fill=0)
+        if rob['is_cleaning']:
+            draw.text((col1_x + 60, y3 + 35), f"Clean: {rob['current_area']:.1f} m2 ({rob['pct']:.0f}%)",
+                      font=fonts['24'], fill=0)
+            clamped_pct = min(rob['pct'], 100)
+            draw.rectangle((col1_x + 60, y3 + 70, col1_x + 390, y3 + 90), outline=0)
+            draw.rectangle((col1_x + 60, y3 + 70, col1_x + 60 + int(330 * (clamped_pct / 100)), y3 + 90), fill=0)
+        else:
+            draw.text((col1_x + 60, y3 + 35), f"Last: {rob['last_date']} | {rob['ref_area']:.1f} m2", font=fonts['24'],
+                      fill=0)
+    elif ENABLE_ANTIGRAVITY:
+        draw_icon(draw, col1_x, y3, "icon_cpu", (50, 50))
+        draw.text((col1_x + 60, y3), "ANTIGRAVITY USAGE", font=fonts['28'], fill=0)
+        
+        if antigravity.get('error'):
+            draw.text((col1_x + 60, y3 + 35), "Error loading data", font=fonts['20'], fill=0)
+        else:
+            models = antigravity.get('models', [])
+            opus = next((m for m in models if m.get('modelId') == 'claude-opus-4-6-thinking'), None)
+            gemini = next((m for m in models if m.get('modelId') == 'gemini-3-pro-high'), None)
+            
+            y_off = y3 + 35
+            for m_data in (opus, gemini):
+                if m_data:
+                    label = "Opus 4.6" if m_data.get('modelId') == 'claude-opus-4-6-thinking' else "Gemini 3Pro"
+                    pct = m_data.get('usedPercentage', 0)
+                    rem_time = time_until(m_data.get('resetDate'))
+                    
+                    draw.text((col1_x + 60, y_off), f"{label} {pct}% | In {rem_time}", font=fonts['20'], fill=0)
+                    
+                    bx, bw, bh = col1_x + 60, 330, 15
+                    draw.rectangle((bx, y_off + 25, bx + bw, y_off + 25 + bh), outline=0, width=2)
+                    fill_w = int((bw - 4) * min(pct / 100.0, 1.0))
+                    if fill_w > 0: draw.rectangle((bx + 2, y_off + 27, bx + 2 + fill_w, y_off + 25 + bh - 2), fill=0)
+                    
+                    y_off += 50
+    elif ENABLE_CODEX:
+        draw_icon(draw, col1_x, y3, "icon_cpu", (50, 50))
+        draw.text((col1_x + 60, y3), "CODEX AI USAGE", font=fonts['28'], fill=0)
+
+        if codex.get('error'):
+            draw.text((col1_x + 60, y3 + 40), "Codex Usage Error", font=fonts['20'], fill=0)
+        else:
+            # 7-Day limit only: OpenAI has disabled the 5-hour window for now.
+            pct_7d = codex.get('seven_day', {}).get('utilization', 0)
+            resets_7d = codex.get('seven_day', {}).get('resets_at')
+            rem_7d = time_until(resets_7d)
+
+            draw.text((col1_x + 60, y3 + 40), f"7-Day Limit: {round(pct_7d)}% (In {rem_7d})",
+                      font=fonts['20'], fill=0)
+            bx, bw, bh = col1_x + 60, 330, 15
+            draw.rectangle((bx, y3 + 70, bx + bw, y3 + 70 + bh), outline=0, width=2)
+            fill_w = int((bw - 4) * min(pct_7d / 100.0, 1.0))
+            if fill_w > 0:
+                draw.rectangle((bx + 2, y3 + 72, bx + 2 + fill_w, y3 + 70 + bh - 2), fill=0)
+    elif spotify_connected(spotify, time.time()):
+        # Spotify (via Last.fm) takes the Internet Quality slot once connected.
+        if spotify['cover']:
+            Himage.paste(spotify['cover'], (col1_x, y3))
+            if spotify.get('cover_rgb') is not None:
+                color_overlays.append(('image', (col1_x, y3), spotify['cover_rgb']))
+        else:
+            draw_icon(draw, col1_x, y3, "icon_spotify", (120, 120))
+        tx = col1_x + 135
+        tw_max = col_w - 20 - tx
+        playing = spotify['status'] == 'PLAYING'
+        draw_icon(draw, tx, y3 + 2, "icon_play" if playing else "icon_pause", (24, 24))
+        draw.text((tx + 32, y3), "NOW PLAYING" if playing else "LAST PLAYED", font=fonts['20'], fill=0)
+        if spotify['artist'] or spotify['track']:
+            _, af = fit_font(fonts, spotify['artist'], tw_max, sizes=('28', '24', '20'))
+            draw.text((tx, y3 + 35), ellipsize(spotify['artist'], af, tw_max), font=af, fill=0)
+            _, tf = fit_font(fonts, spotify['track'], tw_max, sizes=('24', '20'))
+            draw.text((tx, y3 + 75), ellipsize(spotify['track'], tf, tw_max), font=tf, fill=0)
+        else:
+            draw.text((tx, y3 + 35), "Nothing played yet", font=fonts['24'], fill=0)
+    else:
+        draw_icon(draw, col1_x, y3, "icon_wifi", (50, 50))
+        if ping['history']:
+            cur_ms = ping['current']
+            ping_text = f"Internet Quality: {cur_ms} ms" if cur_ms is not None else "Internet Quality: no reply"
+            draw.text((col1_x + 60, y3), ping_text, font=fonts['28'], fill=0)
+            color = ping_color(cur_ms)
+            if color: color_overlays.append(('text', (col1_x + 60, y3), ping_text, fonts['28'], color))
+        else:
+            draw.text((col1_x + 60, y3), "Internet Quality: --", font=fonts['28'], fill=0)
+        draw_ping_bars(draw, col1_x, y3 + 60, list(ping['history']), color_overlays, max_items=50, width=400, height=40)
+
+    draw.line((col_w, 10, col_w, 470), fill=0, width=2)
+
+    # --- COLUMN 2 (Weather: current, wind, details, then hours and days) ---
+    col2_x = col_w + 20
+    col2_r = col_w * 2 - 20
+
+    if 'current' in weather:
+        cur = weather['current']
+        temp = cur.get('temperature_2m', 0)
+        hum = cur.get('relative_humidity_2m', 0)
+        pres = cur.get('surface_pressure', 0)
+        w_code = cur.get('weather_code', 0)
+        wind_dir = cur.get('wind_direction_10m', 0)
+        wind_spd = cur.get('wind_speed_10m', 0)
+        is_day = cur.get('is_day', 1)
+        uv_index = cur.get('uv_index', 0.0)
+
+        # Prefer the Tempest (local station) while its data is fresh.
+        now_ts = time.time()
+        tp = tempest if (ENABLE_TEMPEST and now_ts - tempest.get('obs_time', 0) < TEMPEST_STALE_S) else None
+        if tp:
+            if tp.get('humidity') is not None: hum = round(tp['humidity'])
+            if tp.get('uv') is not None: uv_index = tp['uv']
+            if tp.get('wind_avg') is not None:
+                wind_spd = round(convert_wind(tp['wind_avg']), 1)
+                wind_dir = tp.get('wind_dir') or 0
+
+        # Icon and temperature (smaller font if it would reach the list).
+        draw_icon(draw, col2_x, 8, get_weather_icon(w_code, is_day), (70, 70))
+        temp_txt = f"{math.floor(temp + 0.5)}°"
+        tfont = fonts['80'] if text_width(fonts['80'], temp_txt) <= 128 else fonts['60']
+        draw.text((col2_x + 78, 0 if tfont is fonts['80'] else 10), temp_txt, font=tfont, fill=0)
+
+        # Wind compass with the speed inside.
+        cx, cy, r = col2_x + 90, 190, 55
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=0, width=2)
+        for angle in range(0, 360, 45):
+            rad_tick = math.radians(angle)
+            inner_r = r - 8 if angle % 90 == 0 else r - 4
+            draw.line((cx + inner_r * math.cos(rad_tick), cy + inner_r * math.sin(rad_tick),
+                       cx + r * math.cos(rad_tick), cy + r * math.sin(rad_tick)), fill=0, width=2)
+        draw_centered(draw, cx, cy - r - 24, "N", fonts['20'])
+        rad_arrow = math.radians(wind_dir - 90)
+        base_angle = math.radians(150)
+        draw.polygon([(cx + (r - 10) * math.cos(rad_arrow), cy + (r - 10) * math.sin(rad_arrow)),
+                      (cx + 18 * math.cos(rad_arrow + base_angle), cy + 18 * math.sin(rad_arrow + base_angle)),
+                      (cx + 18 * math.cos(rad_arrow - base_angle), cy + 18 * math.sin(rad_arrow - base_angle))],
+                     fill=0)
+        draw_centered(draw, cx, cy + 16, f"{wind_spd} {WIND_UNIT_LABELS.get(WIND_UNIT, WIND_UNIT)}", fonts['20'])
+
+        # Labelled values; highlighted ones are drawn white on black.
+        uv_rounded = math.floor(uv_index + 0.5)
+        rows = [("UV", str(uv_rounded), uv_rounded >= 6),
+                ("Humidity", f"{hum}%", False),
+                ("Press.", format_pressure(pres), False),
+                ("AQI", str(aqi), aqi >= 50)]
+        if tp:
+            raining = tempest_is_raining(tp, now_ts)
+            strikes = tp.get('strikes_1h', 0)
+            last_t = tp.get('last_strike_time', 0)
+            strike_txt = str(strikes)
+            if now_ts - last_t < 3 * 3600 and tp.get('last_strike_km') is not None:
+                strike_txt += f" | {format_distance(tp['last_strike_km'])}"
+            rows += [("Rain 1h", format_rain(tp.get('rain_1h_mm', 0)), False),
+                     ("Rain 24h", format_rain(tp.get('rain_24h_mm', 0)), False),
+                     ("Rain now", "YES" if raining else "No", raining),
+                     ("Strikes", strike_txt, strikes > 0)]
+        lx = col2_x + 215
+        for i, (label, val, hot) in enumerate(rows):
+            y = 10 + i * 33
+            draw.text((lx, y), label, font=fonts['20'], fill=0)
+            vf = fonts['24']
+            if text_width(fonts['20'], label) + text_width(vf, val) + 10 > col2_r - lx:
+                vf = fonts['20']
+            vx = col2_r - text_width(vf, val)
+            if hot:
+                draw.rectangle((vx - 4, y, col2_r + 2, y + 28), fill=0)
+                draw.text((vx, y - 1), val, font=vf, fill=255)
+            else:
+                draw.text((vx, y - 1), val, font=vf, fill=0)
+
+        draw.line((col2_x, 284, col2_r, 284), fill=0, width=2)
+
+        # One strip: the next 3 hours, then 5 days (high over low).
+        hourly = weather.get('hourly', {})
+        times = hourly.get('time', [])
+        temps = hourly.get('temperature_2m', [])
+        codes = hourly.get('weather_code', [])
+        try:
+            start_idx = times.index(datetime.now().strftime("%Y-%m-%dT%H:00")) + 1
+        except ValueError:
+            start_idx = 0
+        slots = []
+        for idx in range(start_idx, min(start_idx + 3, len(times), len(temps), len(codes))):
+            slots.append((times[idx][11:13], codes[idx], temps[idx], None))
+        n_hours = len(slots)
+        daily = weather.get('daily', {})
+        d_times = daily.get('time', [])
+        d_codes = daily.get('weather_code', [])
+        d_max = daily.get('temperature_2m_max', [])
+        d_min = daily.get('temperature_2m_min', [])
+        for i in range(min(5, len(d_times), len(d_codes), len(d_max), len(d_min))):
+            try:
+                label = datetime.strptime(d_times[i], "%Y-%m-%d").strftime("%a")
+            except ValueError:
+                label = d_times[i][5:]
+            slots.append((label, d_codes[i], d_max[i], d_min[i]))
+        if slots:
+            sw = (col2_r - col2_x) / 8
+            for i, (label, code, hi, lo) in enumerate(slots):
+                scx = col2_x + i * sw + sw / 2
+                draw_centered(draw, scx, 296, label, fonts['20'])
+                draw_icon(draw, int(scx - 20), 324, get_weather_icon(code, 1), (40, 40))
+                if hi is not None:
+                    draw_centered(draw, scx, 370, f"{math.floor(hi + 0.5)}°", fonts['22'])
+                if lo is not None:
+                    draw_centered(draw, scx, 398, f"{math.floor(lo + 0.5)}°", fonts['20'])
+            if n_hours:
+                xs = col2_x + n_hours * sw
+                draw.line((xs, 296, xs, 438), fill=0, width=2)
+                draw_centered(draw, col2_x + n_hours * sw / 2, 442, "NEXT HOURS", fonts['16'])
+            draw_centered(draw, col2_x + n_hours * sw + (len(slots) - n_hours) * sw / 2, 442, "5 DAYS", fonts['16'])
+    else:
+        draw.text((col2_x, 20), "WEATHER", font=fonts['28'], fill=0)
+        draw.text((col2_x, 65), "Waiting for data...", font=fonts['20'], fill=0)
+
+    draw.line((col_w * 2, 10, col_w * 2, 470), fill=0, width=2)
+
+    # --- COLUMN 3 (Time, Claude/Progress, Gmail) ---
+    col3_x = col_w * 2 + 30
+    dt = datetime.now()
+
+    # 1. Time & Date
+    ccolor = clock_color(dt, weather) if CLOCK_DAYLIGHT_COLORS else None
+    draw_clock(draw, (col3_x, 8, epd.width - 20, 118), dt.strftime("%H%M"), fonts['clock'],
+               color_overlays, ccolor, CLOCK_YELLOW_OUTLINE_PX if ccolor == 'yellow' else 0)
+
+    date_str = dt.strftime("%d %B %Y")
+    day_str = dt.strftime("%a").upper()
+
+    draw.text((col3_x, 124), date_str, font=fonts['32'], fill=0)
+    draw.text((col3_x + 340, 124), day_str, font=fonts['32'], fill=0)
+
+    draw.line((col3_x, 166, epd.width - 20, 166), fill=0, width=2)
+
+    # 2. Claude AI OR Time Progress (Spotify is in column 1)
+    sp_y = 182
+    # Clear background for widget (down to the divider above Gmail at y=380)
+    draw.rectangle((col3_x, sp_y, col3_x + 420, 376), fill=255)
+
+    if ENABLE_CLAUDE:
+        draw.text((col3_x, sp_y), "CLAUDE AI USAGE", font=fonts['28'], fill=0)
+
+        if claude.get('error'):
+            draw.text((col3_x, sp_y + 50), "Claude Usage Error", font=fonts['24'], fill=0)
+        else:
+            # 7-day limit plus per-model weekly limits (e.g. Fable): one bar
+            # each, label on the left, one shared even-pace marker underneath.
+            seven = claude.get('seven_day', {})
+            resets_7d = seven.get('resets_at')
+            rows = [("7-Day", seven.get('utilization', 0) or 0, resets_7d)]
+            for sc in claude.get('scoped', []):
+                if sc.get('name') in CLAUDE_SCOPED_MODELS:
+                    rows.append((sc['name'], sc.get('utilization', 0) or 0, sc.get('resets_at')))
+
+            draw.text((col3_x, sp_y + 40), f"Weekly limits (Resets in {time_until(resets_7d)})",
+                      font=fonts['20'], fill=0)
+
+            lw_col = max(text_width(fonts['20'], f"{name} 100%") for name, _, _ in rows) + 10
+            bx, bh = col3_x + lw_col, 24
+            bw = 400 - lw_col
+            inner_w = bw - 4
+            row_dy = 40
+            first_by = sp_y + 76
+            fills = []
+            for i, (name, pct, resets) in enumerate(rows):
+                by = first_by + i * row_dy
+                draw.text((col3_x, by), f"{name} {round(pct)}%", font=fonts['20'], fill=0)
+                draw.rectangle((bx, by, bx + bw, by + bh), outline=0, width=2)
+                fill_w = int(inner_w * min(pct / 100.0, 1.0))
+                color = usage_pace_color(pct, window_elapsed_pct(resets))
+                if fill_w > 0:
+                    rect = (bx + 2, by + 2, bx + 2 + fill_w, by + bh - 2)
+                    draw.rectangle(rect, fill=0)
+                    if color: color_overlays.append(('rect', rect, color))
+                fills.append((by, fill_w))
+
+            elapsed = window_elapsed_pct(resets_7d)
+            if elapsed is not None:
+                # Pace marker: where usage would be at an even burn rate. A
+                # 3 px line through every bar (white over fills so it shows),
+                # with a pointer and label under the last bar.
+                last_by = fills[-1][0]
+                mx = bx + 2 + int(inner_w * elapsed / 100.0)
+                mx = max(bx + 3, min(mx, bx + bw - 3))
+                draw.rectangle((mx - 1, first_by - 5, mx + 1, last_by + bh + 2), fill=0)
+                for by, fill_w in fills:
+                    if fill_w > 0 and mx - 1 <= bx + 2 + fill_w:
+                        inner = (mx - 1, by + 2, mx + 1, by + bh - 2)
+                        draw.rectangle(inner, fill=255)
+                        color_overlays.append(('rect', inner, 'white'))
+                ty = last_by + bh + 4
+                draw.polygon([(mx, ty), (mx - 6, ty + 9), (mx + 6, ty + 9)], fill=0)
+                label = f"Even pace {round(elapsed)}%"
+                lw = text_width(fonts['20'], label)
+                lx = mx + 12 if mx + 12 + lw <= col3_x + 420 else mx - 12 - lw
+                draw.text((lx, ty + 2), label, font=fonts['20'], fill=0)
+
+    else:
+        # Fallback: Time Progress
+        tp_y = sp_y
+        draw.text((col3_x, tp_y), "TIME PROGRESS", font=fonts['28'], fill=0)
+
+        day_pct = (dt.hour * 3600 + dt.minute * 60 + dt.second) / 86400.0
+        days_in_m = calendar.monthrange(dt.year, dt.month)[1]
+        month_pct = (dt.day - 1 + (dt.hour / 24.0)) / days_in_m
+        days_in_y = 366 if calendar.isleap(dt.year) else 365
+        year_pct = (dt.timetuple().tm_yday - 1 + (dt.hour / 24.0)) / days_in_y
+
+        def draw_prog(y_offset, label, pct):
+            draw.text((col3_x, tp_y + y_offset), label, font=fonts['24'], fill=0)
+            bx = col3_x + 110
+            bw = 200
+            bh = 20
+            draw.rectangle((bx, tp_y + y_offset + 2, bx + bw, tp_y + y_offset + bh + 2), outline=0, width=2)
+            if pct > 0:
+                fill_w = int((bw - 4) * min(pct, 1.0))
+                if fill_w > 0:
+                    draw.rectangle((bx + 2, tp_y + y_offset + 4, bx + 2 + fill_w, tp_y + y_offset + bh), fill=0)
+            draw.text((bx + bw + 15, tp_y + y_offset), f"{int(pct * 100)}%", font=fonts['24'], fill=0)
+
+        draw_prog(40, "DAY", day_pct)
+        draw_prog(75, "MONTH", month_pct)
+        draw_prog(110, "YEAR", year_pct)
+
+    draw.line((col3_x, 380, epd.width - 20, 380), fill=0, width=2)
+
+    # 3. 3D printer while it is busy, otherwise the EV (replaces unread mail)
+    sy = 390
+    bx0, bx1 = col3_x + 72, epd.width - 20
+    p_status = str(printer.get('status', 'OFFLINE')).upper()
+    p_busy = ENABLE_BAMBU and p_status in ('RUNNING', 'PREPARE', 'PAUSE', 'SLICING', 'FAILED')
+    car_ok = car.get('ok_time') and time.time() - car['ok_time'] < CAR_STALE_S
+    if p_busy or (ENABLE_BAMBU and not car_ok):
+        draw_icon(draw, col3_x, sy + 4, "icon_3d", (60, 60))
+        draw.text((bx0, sy - 4), f"PRINTER: {p_status}", font=fonts['24'], fill=0)
+        if p_status == 'FAILED':
+            color_overlays.append(('text', (bx0, sy - 4), f"PRINTER: {p_status}", fonts['24'], 'red'))
+        if p_status not in ("OFFLINE", "UNKNOWN", "FINISH"):
+            percent = printer.get('percentage', 0) or 0
+            draw.rectangle((bx0, sy + 30, bx1, sy + 48), outline=0, width=2)
+            fw = int((bx1 - bx0 - 4) * max(0, min(percent, 100)) / 100)
+            if fw > 0:
+                draw.rectangle((bx0 + 2, sy + 32, bx0 + 2 + fw, sy + 46), fill=0)
+            draw.text((bx0, sy + 54),
+                      f"{percent}% | Rem: {printer.get('remaining_time', '0')}m | {printer.get('layers', '0/0')} L",
+                      font=fonts['20'], fill=0)
+    elif car_ok:
+        soc = car['soc']
+        color = 'red' if soc <= CAR_LOW_PCT else None
+        draw_battery(draw, col3_x + 14, sy - 2, 36, 72, soc, car.get('charging'), color_overlays, color)
+        draw.text((bx0, sy - 4), f"{CAR_NAME}: {round(soc)}%", font=fonts['24'], fill=0)
+        draw.rectangle((bx0, sy + 30, bx1, sy + 48), outline=0)
+        fill = (bx0, sy + 30, bx0 + int((bx1 - bx0) * max(0, min(soc, 100)) / 100), sy + 48)
+        if fill[2] > fill[0]:
+            draw.rectangle(fill, fill=0)
+            if color: color_overlays.append(('rect', fill, color))
+        if car.get('charging'):
+            state = f"Charging, full in {fmt_minutes(car['full_in_min'])}" if car.get('full_in_min') else "Charging"
+        elif car.get('status') == 'FULLY_CHARGED' and car.get('plugged'):
+            state = "Charged, plugged in"
+        elif car.get('plugged'):
+            state = "Plugged in"
+        elif car.get('plugged') is False:
+            state = "Unplugged"
+        else:
+            state = ""
+        parts = [f"{round(car['range_mi'])} mi"] if car.get('range_mi') is not None else []
+        if state: parts.append(state)
+        try:
+            upd = datetime.fromisoformat(car['updated'].replace('Z', '+00:00'))
+            if time.time() - upd.timestamp() > 2 * 3600:
+                parts.append(f"as of {upd.astimezone().strftime('%a %H%M')}")
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        draw.text((bx0, sy + 54), ellipsize(" | ".join(parts), fonts['20'], bx1 - bx0), font=fonts['20'], fill=0)
+
+    # Only the (G) panel can show color; the B/W panel keeps the black fills.
+    if PANEL_TYPE == 'G' and color_overlays:
+        Himage = Himage.convert('RGB')
+        cdraw = ImageDraw.Draw(Himage)
+        for item in color_overlays:
+            if item[0] == 'rect':
+                _, rect, color = item
+                cdraw.rectangle(rect, fill=color)
+            elif item[0] == 'image':
+                _, xy, img = item
+                Himage.paste(img, xy)
+            elif item[0] == 'poly':
+                _, pts, color = item
+                cdraw.polygon(pts, fill=color, outline='black')
+            elif item[0] == 'ellipse':
+                _, box, color = item
+                cdraw.ellipse(box, fill=color)
+            elif item[0] == 'fill_white':
+                # Color only the white pixels inside a rounded rect (minus
+                # holes), so black text and outlines drawn there stay black.
+                _, rect, color, radius, holes = item
+                x0, y0, x1, y1 = (int(round(v)) for v in rect)
+                region = Himage.crop((x0, y0, x1 + 1, y1 + 1))
+                shape = Image.new('L', region.size, 0)
+                sdraw = ImageDraw.Draw(shape)
+                sdraw.rounded_rectangle((0, 0, x1 - x0, y1 - y0), radius=radius, fill=255)
+                for hx0, hy0, hx1, hy1 in holes:
+                    sdraw.rounded_rectangle((hx0 - x0, hy0 - y0, hx1 - x0, hy1 - y0), radius=radius, fill=0)
+                white = region.convert('L').point(lambda v: 255 if v >= 250 else 0)
+                region.paste(color, mask=ImageChops.multiply(shape, white))
+                Himage.paste(region, (x0, y0))
+            else:
+                _, xy, text, font, color = item[:5]
+                outline = item[5] if len(item) > 5 else 0
+                # Mode '1' text is not anti-aliased, so the mask matches the
+                # black glyphs already drawn exactly (no dark edge slivers).
+                mask = Image.new('1', Himage.size, 0)
+                ImageDraw.Draw(mask).text(xy, text, font=font, fill=1)
+                if outline:
+                    mask = mask.convert('L').filter(ImageFilter.MinFilter(2 * outline + 1)).convert('1')
+                Himage.paste(color, mask=mask)
+
+    return Himage
+
+
+DISPLAY_RENDERERS = {1: render_display_1, 2: render_display_2}
+
+
+def render_screen(epd, fonts):
+    return DISPLAY_RENDERERS.get(DISPLAY_LAYOUT, render_display_1)(epd, fonts)
 
 
 # --- MAIN LOOP ---
@@ -1922,7 +2785,10 @@ def main():
             return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
 
         fonts = {
+            '16': load_font('Aldrich-Regular.ttc', 16),
+            '18': load_font('Aldrich-Regular.ttc', 18),
             '20': load_font('Aldrich-Regular.ttc', 20),
+            '22': load_font('Aldrich-Regular.ttc', 22),
             '24': load_font('Aldrich-Regular.ttc', 24),
             '28': load_font('Aldrich-Regular.ttc', 28),
             '32': load_font('Aldrich-Regular.ttc', 32),
