@@ -135,17 +135,19 @@ The vehicle is polled once an hour (`SMARTCAR_POLL_S`), since Smartcar plans cap
 - **2**: a work calendar in column 1 (above the Spotify/ping widget), all the weather in column 2 (current conditions, wind, details, the next 3 hours and 5 days), and in column 3 the 3D printer while it is printing, otherwise the EV, in place of unread mail.
 
 ### Work calendar (Display 2)
-A Google-Calendar-style day view of one calendar: the current hour plus the next four (`CALENDAR_WINDOW_H`), with a red line at the current time. Accepted meetings that have not ended are yellow, past ones white, and ones you have not answered yet are outlined. The header shows the next meeting.
-1. Install the parser: `pip3 install icalendar recurring-ical-events` (add `--break-system-packages` if pip refuses on Raspberry Pi OS).
-2. In Google Calendar on the web: Settings > (the calendar) > Integrate calendar, copy **Secret address in iCal format**. (If it is missing, your Google Workspace admin has disabled it.)
-3. Create `calendar.json` in the dashboard directory (it is gitignored; the address gives read access to the calendar, so keep it private):
-   ```json
-   {"ics_url": "https://calendar.google.com/calendar/ical/.../private-.../basic.ics",
-    "self_email": "you@example.com"}
-   ```
-   `self_email` is optional: with it, meetings you declined are hidden and ones you have not accepted are outlined.
+A Google-Calendar-style day view of today: the current hour plus the next four (`CALENDAR_WINDOW_H`), with a red line at the current time. Accepted meetings that have not ended are yellow, past ones white, and ones you have not answered yet are outlined; declined meetings are hidden. The header shows the next meeting today.
 
-The feed is downloaded every 10 minutes (`CALENDAR_POLL_S`), only while Display 2 is selected.
+The Pi asks the Google Calendar API (read-only) for today's events only, every 5 minutes (`CALENDAR_POLL_S`); each request is a few KB. It runs `calendar_fetch.py` in a separate low-priority process, only while Display 2 is selected.
+
+1. Use the same Google Cloud project and `credentials.json` as for Gmail (see below), and enable the **Google Calendar API** there (APIs & Services → Library).
+2. On a computer with a web browser, in this directory: `python3 calendar_auth.py`. Sign in with the account whose calendar you want (e.g. your work account) and approve read-only calendar access. It writes `calendar_token.json` and should report `refresh token: yes`.
+3. Copy `calendar_token.json` to the dashboard directory on the Pi (it is gitignored):
+   ```shell
+   scp calendar_token.json pi@<pi-host>:~/Waveshare-ePaper-10.85-dashboard/
+   ```
+4. Optional: to show a calendar other than the account's primary one, create `calendar.json` on the Pi with `{"calendar_id": "name@example.com"}`.
+
+To test on the Pi: `python3 calendar_fetch.py calendar_token.json calendar.json --timing > /dev/null`.
 
 ### Tempest Weather Station
 Set `ENABLE_TEMPEST = True` in `main.py`. Nothing else is needed: the dashboard listens for the Tempest hub's local UDP broadcasts (port 50222), so no API token or internet connection is used. The hub and the Pi must be on the same network (broadcasts don't cross VLANs or subnets).

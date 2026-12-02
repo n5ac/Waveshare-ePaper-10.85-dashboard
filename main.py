@@ -135,19 +135,18 @@ CAR_NAME = 'HUMMER EV'
 CAR_LOW_PCT = 20           # (G) panel: battery bar red at or below this
 CAR_STALE_S = 6 * 3600     # hide the widget if no good reply for this long
 
-# Work calendar (Display 2, column 1): a Google-Calendar-style day view.
-# Read from the calendar's "Secret address in iCal format" (Google Calendar >
-# Settings > the calendar > Integrate calendar), so the Pi needs no Google
-# sign-in. Enabled when calendar.json exists (gitignored, keep it secret):
-#   {"ics_url": "https://calendar.google.com/calendar/ical/.../basic.ics",
-#    "self_email": "you@example.com"}
-# self_email is optional: with it, meetings you declined are hidden and ones
-# you have not accepted yet are drawn outlined instead of filled.
-# Needs: pip3 install icalendar recurring-ical-events. Fetched by
-# calendar_fetch.py in its own low-priority, memory-capped process.
-CALENDAR_FILE = os.path.join(BASE_DIR, 'calendar.json')
-CALENDAR_POLL_S = 600      # how often the feed is downloaded
-CALENDAR_FETCH_TIMEOUT_S = 180   # kill the fetch process after this long
+# Work calendar (Display 2, column 1): a Google-Calendar-style day view of
+# today, read through the Google Calendar API (read-only). Enabled when
+# calendar_token.json exists (made by calendar_auth.py on a computer with a
+# browser, then copied here; gitignored). Optional calendar.json picks the
+# calendar: {"calendar_id": "you@example.com"}; default is the signed-in
+# account's primary calendar. Meetings you declined are hidden, ones you have
+# not accepted yet are drawn outlined. Fetched by calendar_fetch.py in its own
+# low-priority, memory-capped process; only today is requested (a few KB).
+CALENDAR_TOKEN_FILE = os.path.join(BASE_DIR, 'calendar_token.json')
+CALENDAR_FILE = os.path.join(BASE_DIR, 'calendar.json')   # optional: which calendar
+CALENDAR_POLL_S = 300      # how often today's events are fetched
+CALENDAR_FETCH_TIMEOUT_S = 90    # kill the fetch process after this long
 CALENDAR_WINDOW_H = 5      # hours shown, starting at the current hour
 
 STRAVA_CONF = {
@@ -940,10 +939,11 @@ def update_data_thread():
 
 # --- WORK CALENDAR THREAD (Display 2) ---
 CALENDAR_ERRORS = {
-    2: "Missing Python packages:\nicalendar recurring-ical-events",
-    3: "Calendar download failed",
+    2: "Missing Python package:\ngoogle-auth (see README)",
+    3: "Calendar request failed",
     4: "Calendar error (see log)",
-    5: "Calendar feed too large",
+    5: "Calendar fetch out of memory",
+    6: "Calendar sign-in expired:\nrun calendar_auth.py again",
 }
 
 
@@ -955,11 +955,11 @@ def calendar_thread():
     while True:
         now = time.time()
         events, err = None, ''
-        if not os.path.exists(CALENDAR_FILE):
-            err = "No calendar.json (see README)"
+        if not os.path.exists(CALENDAR_TOKEN_FILE):
+            err = "No calendar_token.json\n(see README)"
         else:
             try:
-                r = subprocess.run([sys.executable, script, CALENDAR_FILE], capture_output=True,
+                r = subprocess.run([sys.executable, script, CALENDAR_TOKEN_FILE, CALENDAR_FILE], capture_output=True,
                                    text=True, timeout=CALENDAR_FETCH_TIMEOUT_S)
                 if r.returncode == 0:
                     events = json.loads(r.stdout)
@@ -979,8 +979,7 @@ def calendar_thread():
                 data_store.calendar['error'] = err
         if events is not None:
             logging.info(f"Calendar: {len(events)} events loaded in {time.time() - now:.1f} s")
-        # Retry sooner after a failure, but not so often that a bad feed loads the Pi.
-        time.sleep(CALENDAR_POLL_S if events is not None else 300)
+        time.sleep(CALENDAR_POLL_S)
 
 
 # --- TEMPEST UDP LISTENER ---
@@ -1569,7 +1568,7 @@ def draw_calendar_day(draw, box, cal, fonts, overlays):
         if cal.get('ok_time') and now_ts - cal['ok_time'] > 3 * CALENDAR_POLL_S:
             right = f"Calendar as of {datetime.fromtimestamp(cal['ok_time']):%H%M}"
         elif nxt is None:
-            right = "No more meetings"
+            right = "No more meetings today"
         else:
             st = datetime.fromtimestamp(nxt['start'])
             mins = (nxt['start'] - now_ts) / 60

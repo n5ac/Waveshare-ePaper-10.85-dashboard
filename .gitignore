@@ -15,6 +15,7 @@ spotify_token.json
 spotify_token.json.tmp
 smartcar.json
 calendar.json
+calendar_token.json
 strava_token.json
 
 # Claude Code personal settings

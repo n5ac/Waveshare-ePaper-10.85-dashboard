@@ -116,13 +116,12 @@ A healthy run logs BUSY released after about 17-20 s on `display`.
 `DISPLAY_LAYOUT` (1 or 2, env var overrides) picks `render_display_1` (the
 original, keep unchanged) or `render_display_2` (work calendar in column 1, all
 weather in column 2, printer/EV in place of Gmail). Display 2's calendar comes
-from a secret iCal URL in the gitignored `calendar.json`; never log that URL
-(requests exceptions include it). The fetch runs in `calendar_fetch.py` as a
-separate process (nice 19, 200 MB data cap, 180 s timeout): the first version
-parsed in-process and made the Pi crawl until it was rebooted (2026-12-02).
-It streams the feed and drops old VEVENTs before parsing, because a Google
-feed holds years of meetings. `calendar_fetch.py calendar.json --timing`
-prints time and peak memory per step. Overlays in Display 2
+from the Google Calendar API, today only (`calendar_fetch.py`, run as a
+separate process: nice 19, 200 MB data cap, 90 s timeout; token from
+`calendar_auth.py` in the gitignored `calendar_token.json`). Don't go back to
+the secret iCal address: it always sends the whole history (31 MB, 15k events
+for the work calendar), and fetching it every 10 min swamped the Pi Zero
+(ping and Claude widgets failed, SSH unusable) on 2026-12-02. Overlays in Display 2
 add `('ellipse', box, color)` and `('fill_white', rect, color, radius, holes)`,
 which colors only the white pixels in a rounded rect so text stays black.
 
