@@ -117,8 +117,12 @@ A healthy run logs BUSY released after about 17-20 s on `display`.
 original, keep unchanged) or `render_display_2` (work calendar in column 1, all
 weather in column 2, printer/EV in place of Gmail). Display 2's calendar comes
 from a secret iCal URL in the gitignored `calendar.json`; never log that URL
-(requests exceptions include it). `ics_prefilter` drops old VEVENTs before
-parsing because a Google feed holds years of meetings. Overlays in Display 2
+(requests exceptions include it). The fetch runs in `calendar_fetch.py` as a
+separate process (nice 19, 200 MB data cap, 180 s timeout): the first version
+parsed in-process and made the Pi crawl until it was rebooted (2026-12-02).
+It streams the feed and drops old VEVENTs before parsing, because a Google
+feed holds years of meetings. `calendar_fetch.py calendar.json --timing`
+prints time and peak memory per step. Overlays in Display 2
 add `('ellipse', box, color)` and `('fill_white', rect, color, radius, holes)`,
 which colors only the white pixels in a rounded rect so text stays black.
 

@@ -18,7 +18,6 @@ import subprocess
 import math
 import calendar
 import urllib.parse
-import re
 from collections import deque
 from datetime import datetime, timezone, timedelta, time as dtime
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter, ImageChops
@@ -144,9 +143,11 @@ CAR_STALE_S = 6 * 3600     # hide the widget if no good reply for this long
 #    "self_email": "you@example.com"}
 # self_email is optional: with it, meetings you declined are hidden and ones
 # you have not accepted yet are drawn outlined instead of filled.
-# Needs: pip3 install icalendar recurring-ical-events
+# Needs: pip3 install icalendar recurring-ical-events. Fetched by
+# calendar_fetch.py in its own low-priority, memory-capped process.
 CALENDAR_FILE = os.path.join(BASE_DIR, 'calendar.json')
 CALENDAR_POLL_S = 600      # how often the feed is downloaded
+CALENDAR_FETCH_TIMEOUT_S = 180   # kill the fetch process after this long
 CALENDAR_WINDOW_H = 5      # hours shown, starting at the current hour
 
 STRAVA_CONF = {
@@ -938,9 +939,19 @@ def update_data_thread():
 
 
 # --- WORK CALENDAR THREAD (Display 2) ---
+CALENDAR_ERRORS = {
+    2: "Missing Python packages:\nicalendar recurring-ical-events",
+    3: "Calendar download failed",
+    4: "Calendar error (see log)",
+    5: "Calendar feed too large",
+}
+
+
 def calendar_thread():
-    """Download and parse the calendar feed on its own thread: a slow download
-    (up to 30 s) plus the parse must not hold up ping, Spotify and the rest."""
+    """Fetch the calendar in a separate low-priority process with a memory
+    cap and a time limit (calendar_fetch.py): parsing a years-long feed must
+    never slow down the Pi or the rest of the dashboard."""
+    script = os.path.join(BASE_DIR, 'calendar_fetch.py')
     while True:
         now = time.time()
         events, err = None, ''
@@ -948,18 +959,19 @@ def calendar_thread():
             err = "No calendar.json (see README)"
         else:
             try:
-                events = fetch_calendar()
-            except ImportError:
-                err = "Missing Python packages:\nicalendar recurring-ical-events"
-                logging.error("Calendar: pip3 install icalendar recurring-ical-events")
-            except requests.RequestException as e:
-                # Never log the exception text: it contains the secret feed URL.
-                code = getattr(getattr(e, 'response', None), 'status_code', None)
-                err = f"Calendar download failed{f' ({code})' if code else ''}"
-                logging.error(f"Calendar: {type(e).__name__}{f' HTTP {code}' if code else ''}")
+                r = subprocess.run([sys.executable, script, CALENDAR_FILE], capture_output=True,
+                                   text=True, timeout=CALENDAR_FETCH_TIMEOUT_S)
+                if r.returncode == 0:
+                    events = json.loads(r.stdout)
+                else:
+                    err = CALENDAR_ERRORS.get(r.returncode, "Calendar error (see log)")
+                    logging.error(f"Calendar: fetch exited {r.returncode}: {r.stderr.strip()[-300:]}")
+            except subprocess.TimeoutExpired:
+                err = "Calendar fetch timed out"
+                logging.error(f"Calendar: fetch took over {CALENDAR_FETCH_TIMEOUT_S} s; killed")
             except Exception as e:
                 err = "Calendar error (see log)"
-                logging.error(f"Calendar: parse error: {type(e).__name__}: {str(e)[:200]}")
+                logging.error(f"Calendar: {type(e).__name__}: {str(e)[:200]}")
         with data_store.lock:
             if events is not None:
                 data_store.calendar = {'events': events, 'ok_time': now, 'error': ''}
@@ -967,8 +979,8 @@ def calendar_thread():
                 data_store.calendar['error'] = err
         if events is not None:
             logging.info(f"Calendar: {len(events)} events loaded in {time.time() - now:.1f} s")
-        # Retry sooner after a failure.
-        time.sleep(CALENDAR_POLL_S if events is not None else 60)
+        # Retry sooner after a failure, but not so often that a bad feed loads the Pi.
+        time.sleep(CALENDAR_POLL_S if events is not None else 300)
 
 
 # --- TEMPEST UDP LISTENER ---
@@ -1311,88 +1323,6 @@ def poll_smartcar():
         logging.warning("Smartcar: no state of charge in the signals response")
         return None
     return car
-
-
-def _ics_keep(ev, day0, day1):
-    """Could this VEVENT (unfolded text) have an occurrence between day0 and
-    day1 (YYYYMMDD strings, compared as text)?"""
-    rr = re.search(r'^RRULE:(.*)$', ev, re.M)
-    if rr:
-        until = re.search(r'UNTIL=(\d{8})', rr.group(1))
-        return not until or until.group(1) >= day0
-    if re.search(r'^RDATE', ev, re.M):
-        return True
-    def day(key):
-        m = re.search(rf'^{key}[;:][^\n]*?(\d{{8}})', ev, re.M)
-        return m.group(1) if m else None
-    start, end, rid = day('DTSTART'), day('DTEND'), day('RECURRENCE-ID')
-    if rid and day0 <= rid <= day1:
-        return True
-    return bool(start) and start <= day1 and (end or start) >= day0
-
-
-def ics_prefilter(text, day0, day1):
-    """Drop VEVENTs that cannot touch [day0, day1]. A Google feed holds years
-    of meetings; parsing all of it every poll is slow on the Pi Zero."""
-    text = re.sub(r'\n[ \t]', '', text.replace('\r\n', '\n'))   # unfold lines
-    out, pos = [], 0
-    for m in re.finditer(r'^BEGIN:VEVENT\n.*?^END:VEVENT\n?', text, re.S | re.M):
-        out.append(text[pos:m.start()])
-        if _ics_keep(m.group(0), day0, day1):
-            out.append(m.group(0))
-        pos = m.end()
-    out.append(text[pos:])
-    return ''.join(out)
-
-
-def fetch_calendar():
-    """Today's and the next two days' events from the iCal feed in
-    CALENDAR_FILE, sorted by start. Raises on any failure."""
-    import icalendar
-    import recurring_ical_events
-    with open(CALENDAR_FILE) as f:
-        cfg = json.load(f)
-    resp = requests.get(cfg['ics_url'], timeout=30)
-    resp.raise_for_status()
-    tz = datetime.now().astimezone().tzinfo
-    today = datetime.now().date()
-    day0 = (today - timedelta(days=1)).strftime('%Y%m%d')
-    day1 = (today + timedelta(days=4)).strftime('%Y%m%d')
-    cal = icalendar.Calendar.from_ical(ics_prefilter(resp.text, day0, day1))
-    win0 = datetime.combine(today, dtime.min).replace(tzinfo=tz)
-    me = (cfg.get('self_email') or '').strip().lower()
-
-    def as_local(v):
-        if hasattr(v, 'hour'):
-            return v.astimezone(tz) if v.tzinfo else v.replace(tzinfo=tz)
-        return datetime.combine(v, dtime.min).replace(tzinfo=tz)   # all-day date
-
-    events = []
-    for ev in recurring_ical_events.of(cal).between(win0, win0 + timedelta(days=3)):
-        if str(ev.get('STATUS', '')).upper() == 'CANCELLED':
-            continue
-        s_raw = ev.get('DTSTART').dt
-        all_day = not hasattr(s_raw, 'hour')   # a date, not a datetime
-        s = as_local(s_raw)
-        if ev.get('DTEND') is not None:
-            e = as_local(ev.get('DTEND').dt)
-        elif ev.get('DURATION') is not None:
-            e = s + ev.get('DURATION').dt
-        else:
-            e = s + (timedelta(days=1) if all_day else timedelta(0))
-        partstat = 'ACCEPTED'
-        if me:
-            att = ev.get('ATTENDEE')
-            for a in (att if isinstance(att, list) else [att] if att else []):
-                if str(a).lower().replace('mailto:', '') == me:
-                    partstat = str(a.params.get('PARTSTAT', 'NEEDS-ACTION')).upper()
-        if partstat == 'DECLINED':
-            continue
-        events.append({'title': str(ev.get('SUMMARY', '') or '(No title)').strip(),
-                       'start': s.timestamp(), 'end': e.timestamp(), 'all_day': all_day,
-                       'tentative': partstat in ('NEEDS-ACTION', 'TENTATIVE')})
-    events.sort(key=lambda x: (x['start'], -x['end']))
-    return events
 
 
 def fmt_minutes(m):
