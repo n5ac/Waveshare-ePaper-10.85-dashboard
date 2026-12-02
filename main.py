@@ -328,7 +328,7 @@ class DataStore:
         self.last_update = {
             'weather': 0, 'strava': 0, 'printer': 0, 'gmail': 0,
             'spotify': 0, 'crypto': 0, 'ping': 0,
-            'claude': 0, 'antigravity': 0, 'codex': 0, 'car': 0, 'calendar': 0
+            'claude': 0, 'antigravity': 0, 'codex': 0, 'car': 0
         }
 
 
@@ -900,31 +900,6 @@ def update_data_thread():
                 except Exception:
                     logging.exception("Smartcar update error")
 
-            if DISPLAY_LAYOUT == 2 and now - data_store.last_update['calendar'] > CALENDAR_POLL_S:
-                data_store.last_update['calendar'] = now
-                events, err = None, ''
-                if not os.path.exists(CALENDAR_FILE):
-                    err = "No calendar.json (see README)"
-                else:
-                    try:
-                        events = fetch_calendar()
-                    except ImportError:
-                        err = "Missing Python packages:\nicalendar recurring-ical-events"
-                        logging.error("Calendar: pip3 install icalendar recurring-ical-events")
-                    except requests.RequestException as e:
-                        # Never log the exception text: it contains the secret feed URL.
-                        code = getattr(getattr(e, 'response', None), 'status_code', None)
-                        err = f"Calendar download failed{f' ({code})' if code else ''}"
-                        logging.error(f"Calendar: {type(e).__name__}{f' HTTP {code}' if code else ''}")
-                    except Exception as e:
-                        err = "Calendar error (see log)"
-                        logging.error(f"Calendar: parse error: {type(e).__name__}: {str(e)[:200]}")
-                with data_store.lock:
-                    if events is not None:
-                        data_store.calendar = {'events': events, 'ok_time': now, 'error': ''}
-                    else:
-                        data_store.calendar['error'] = err
-
             if ENABLE_SPOTIFY and now - data_store.last_update['spotify'] > 20:
                 data_store.last_update['spotify'] = now
                 try:
@@ -960,6 +935,40 @@ def update_data_thread():
 
         gc.collect()
         time.sleep(1)
+
+
+# --- WORK CALENDAR THREAD (Display 2) ---
+def calendar_thread():
+    """Download and parse the calendar feed on its own thread: a slow download
+    (up to 30 s) plus the parse must not hold up ping, Spotify and the rest."""
+    while True:
+        now = time.time()
+        events, err = None, ''
+        if not os.path.exists(CALENDAR_FILE):
+            err = "No calendar.json (see README)"
+        else:
+            try:
+                events = fetch_calendar()
+            except ImportError:
+                err = "Missing Python packages:\nicalendar recurring-ical-events"
+                logging.error("Calendar: pip3 install icalendar recurring-ical-events")
+            except requests.RequestException as e:
+                # Never log the exception text: it contains the secret feed URL.
+                code = getattr(getattr(e, 'response', None), 'status_code', None)
+                err = f"Calendar download failed{f' ({code})' if code else ''}"
+                logging.error(f"Calendar: {type(e).__name__}{f' HTTP {code}' if code else ''}")
+            except Exception as e:
+                err = "Calendar error (see log)"
+                logging.error(f"Calendar: parse error: {type(e).__name__}: {str(e)[:200]}")
+        with data_store.lock:
+            if events is not None:
+                data_store.calendar = {'events': events, 'ok_time': now, 'error': ''}
+            else:
+                data_store.calendar['error'] = err
+        if events is not None:
+            logging.info(f"Calendar: {len(events)} events loaded in {time.time() - now:.1f} s")
+        # Retry sooner after a failure.
+        time.sleep(CALENDAR_POLL_S if events is not None else 60)
 
 
 # --- TEMPEST UDP LISTENER ---
@@ -2802,6 +2811,11 @@ def main():
         t_data = threading.Thread(target=update_data_thread)
         t_data.daemon = True
         t_data.start()
+
+        if DISPLAY_LAYOUT == 2:
+            t_cal = threading.Thread(target=calendar_thread)
+            t_cal.daemon = True
+            t_cal.start()
 
         if ENABLE_TEMPEST:
             t_tempest = threading.Thread(target=tempest_listener_thread)
